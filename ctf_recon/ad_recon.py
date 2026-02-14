@@ -7,6 +7,7 @@ Domain enumeration, Kerberos attacks, and BloodHound collection.
 import re
 from pathlib import Path
 
+from .base import ReconModule
 from .config import Config, WORDLISTS, TOOLS, TIMEOUTS
 from .utils import (
     Console,
@@ -20,7 +21,7 @@ from .utils import (
 )
 
 
-class ADRecon:
+class ADRecon(ReconModule):
     """
     Active Directory reconnaissance.
 
@@ -28,13 +29,13 @@ class ADRecon:
     and prepares data for BloodHound analysis.
     """
 
+    MODULE_NAME = "AD Recon"
+    REQUIRED_TOOLS = ["ldapsearch", "crackmapexec"]
+    OUTPUT_SUBDIR = "ad"
+
     def __init__(self, config: Config, session: ReconSession):
-        self.config = config
-        self.session = session
-        self.target = config.target  # Domain Controller IP
+        super().__init__(config, session)
         self.domain = config.domain or session.domain or ""
-        self.output_dir = session.output_dir / "ad"
-        self.output_dir.mkdir(parents=True, exist_ok=True)
 
         # Collected data
         self.users: list[str] = []
@@ -93,7 +94,7 @@ class ADRecon:
         self._suggest_attacks()
 
         # Print summary
-        self._print_summary()
+        self.summarize()
 
         # Save session
         self.session.save()
@@ -540,9 +541,9 @@ class ADRecon:
             Console.info("No immediate attack vectors identified")
             Console.info("Consider: Password spraying, relay attacks, or further enumeration")
 
-    def _print_summary(self):
+    def summarize(self):
         """Print AD recon summary."""
-        print_module_summary("Active Directory Recon Summary", self.session, category_filter="ad")
+        print_module_summary("AD Recon Summary", self.session, category_filter="ad")
 
         Console.info(f"DC: {self.target}")
         if self.users:

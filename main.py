@@ -17,8 +17,9 @@ import os
 import sys
 from pathlib import Path
 
-from ctf_recon.config import Config, WEB_PORTS, check_tools
-from ctf_recon.utils import Console, ReconSession, validate_target
+from ctf_recon.config import Config, RuntimeContext, WEB_PORTS, check_tools
+from ctf_recon.utils import Console, ReconSession, validate_target, run_modules_parallel
+from ctf_recon.base import get_module_class
 from ctf_recon.initial_recon import InitialRecon
 from ctf_recon.linux_recon import LinuxRecon
 from ctf_recon.windows_recon import WindowsRecon
@@ -26,6 +27,7 @@ from ctf_recon.web_recon import WebRecon
 from ctf_recon.ad_recon import ADRecon
 from ctf_recon.report_gen import ReportGenerator
 from ctf_recon.post_exploit import PostExploit
+from ctf_recon.services_recon import ServicesRecon
 
 
 def parse_args() -> argparse.Namespace:
@@ -56,7 +58,7 @@ Examples:
 
     parser.add_argument(
         "-m", "--module",
-        choices=["initial", "linux", "windows", "web", "ad", "post_exploit", "report", "all"],
+        choices=["initial", "linux", "windows", "web", "ad", "services", "post_exploit", "report", "all"],
         default="all",
         help="Recon module to run (default: all)",
     )
@@ -134,6 +136,12 @@ Examples:
         help="Shell type for post-exploitation (default: auto-detect)",
     )
 
+    parser.add_argument(
+        "--parallel",
+        action="store_true",
+        help="Run enumeration modules in parallel (experimental)",
+    )
+
     return parser.parse_args()
 
 
@@ -155,15 +163,17 @@ def load_or_create_session(args: argparse.Namespace) -> tuple[Config, ReconSessi
 
         config = Config(
             target=session.target,
-            domain=args.domain or session.domain,
-            username=args.user,
-            password=args.password,
+            runtime=RuntimeContext(
+                domain=args.domain or session.domain,
+                username=args.user,
+                password=args.password,
+                shell_type=args.shell_type,
+                ssh_key=args.ssh_key,
+            ),
             output_dir=output_dir,
             interactive=not args.batch,
             scan_udp=args.udp,
             verbose=args.verbose,
-            shell_type=args.shell_type,
-            ssh_key=args.ssh_key,
         )
 
         return config, session
@@ -182,15 +192,17 @@ def load_or_create_session(args: argparse.Namespace) -> tuple[Config, ReconSessi
 
     config = Config(
         target=args.target,
-        domain=args.domain,
-        username=args.user,
-        password=args.password,
+        runtime=RuntimeContext(
+            domain=args.domain,
+            username=args.user,
+            password=args.password,
+            shell_type=args.shell_type,
+            ssh_key=args.ssh_key,
+        ),
         output_dir=output_dir,
         interactive=not args.batch,
         scan_udp=args.udp,
         verbose=args.verbose,
-        shell_type=args.shell_type,
-        ssh_key=args.ssh_key,
     )
 
     target_dir = config.setup_target_directory()
@@ -271,6 +283,11 @@ def run_module(module: str, config: Config, session: ReconSession, args: argpars
             recon = ADRecon(config, session)
             recon.run()
 
+        case "services":
+            _ensure_ports(config, session)
+            recon = ServicesRecon(config, session)
+            recon.run()
+
         case "post_exploit":
             post = PostExploit(config, session)
             post.run()
@@ -312,52 +329,36 @@ def run_full_recon(config: Config, session: ReconSession, args: argparse.Namespa
 
         if choice == "2":
             # Manual selection
-            available = ["linux", "windows", "web", "ad"]
+            available = ["linux", "windows", "web", "ad", "services"]
             Console.info("Available modules: " + ", ".join(available))
             selected = Console.prompt("Enter modules (comma-separated)").split(",")
             suggested_modules = [m.strip() for m in selected if m.strip() in available]
 
-    # Run selected modules
+    # Resolve modules to run (with interactive confirmation)
+    modules_to_run: list[tuple[type, dict]] = []
     for module in suggested_modules:
-        match module:
-            case "linux":
-                if session.os_type == "linux" or not config.interactive:
-                    Console.info("Running Linux enumeration...")
-                    linux_recon = LinuxRecon(config, session)
-                    linux_recon.run()
-                elif Console.confirm("Run Linux enumeration?"):
-                    linux_recon = LinuxRecon(config, session)
-                    linux_recon.run()
+        cls = get_module_class(module)
+        if cls is None:
+            continue
+        kwargs: dict = {}
+        if module == "web":
+            kwargs["port"] = _detect_web_port(session, args.port)
 
-            case "windows":
-                if session.os_type == "windows" or not config.interactive:
-                    Console.info("Running Windows enumeration...")
-                    windows_recon = WindowsRecon(config, session)
-                    windows_recon.run()
-                elif Console.confirm("Run Windows enumeration?"):
-                    windows_recon = WindowsRecon(config, session)
-                    windows_recon.run()
+        if config.interactive:
+            label = cls.MODULE_NAME or module
+            if not Console.confirm(f"Run {label}?"):
+                continue
 
-            case "web":
-                if config.interactive:
-                    if Console.confirm("Run Web Application recon?"):
-                        port = _detect_web_port(session, args.port)
-                        web_recon = WebRecon(config, session, port=port)
-                        web_recon.run()
-                else:
-                    port = _detect_web_port(session, args.port)
-                    web_recon = WebRecon(config, session, port=port)
-                    web_recon.run()
+        modules_to_run.append((cls, kwargs))
 
-            case "ad":
-                if session.is_ad:
-                    if config.interactive:
-                        if Console.confirm("Active Directory detected. Run AD recon?"):
-                            ad_recon = ADRecon(config, session)
-                            ad_recon.run()
-                    else:
-                        ad_recon = ADRecon(config, session)
-                        ad_recon.run()
+    # Run modules — parallel or sequential
+    if getattr(args, "parallel", False) and len(modules_to_run) > 1:
+        Console.info(f"Running {len(modules_to_run)} modules in parallel...")
+        run_modules_parallel(modules_to_run, config, session)
+    else:
+        for cls, kwargs in modules_to_run:
+            Console.info(f"Running {cls.MODULE_NAME}...")
+            cls(config, session, **kwargs).run()
 
     # Final summary
     session.print_summary()

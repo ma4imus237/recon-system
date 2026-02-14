@@ -8,18 +8,20 @@ import re
 import json
 from pathlib import Path
 
+from .base import ReconModule
 from .config import Config, WORDLISTS, TIMEOUTS
 from .utils import (
     Console,
     ReconSession,
     Finding,
     Credential,
+    TIMEOUT_RC,
     run_command,
     safe_write_file,
 )
 
 
-class WebRecon:
+class WebRecon(ReconModule):
     """
     Web application reconnaissance.
 
@@ -27,15 +29,15 @@ class WebRecon:
     and CMS-specific scanning.
     """
 
+    MODULE_NAME = "Web Recon"
+    REQUIRED_TOOLS = ["curl", "gobuster", "whatweb"]
+    OUTPUT_SUBDIR = "web"
+
     def __init__(self, config: Config, session: ReconSession, port: int = 80):
-        self.config = config
-        self.session = session
-        self.target = config.target
+        super().__init__(config, session)
         self.port = port
         self.ssl = port in [443, 8443]
         self.base_url = f"{'https' if self.ssl else 'http'}://{self.target}:{port}"
-        self.output_dir = session.output_dir / "web"
-        self.output_dir.mkdir(parents=True, exist_ok=True)
 
         # Detected technologies
         self.technologies: dict = {}
@@ -90,7 +92,7 @@ class WebRecon:
                 self._run_nikto()
 
         # Print summary
-        self._print_summary()
+        self.summarize()
 
         # Save session
         self.session.save()
@@ -187,7 +189,7 @@ class WebRecon:
                                     self.technologies[name] = version
                         except json.JSONDecodeError:
                             continue
-            except Exception as e:
+            except (json.JSONDecodeError, OSError, KeyError) as e:
                 Console.error(f"Failed to parse WhatWeb output: {e}")
 
             # Print detected technologies
@@ -334,25 +336,28 @@ class WebRecon:
 
         if returncode == 0:
             Console.success(f"Directory enumeration complete. Results saved to {output_file}")
-
-            # Parse results
-            if output_file.exists():
-                with open(output_file) as f:
-                    results = f.read()
-
-                # Count findings
-                lines = [l for l in results.strip().split("\n") if l.strip()]
-                Console.finding("WEB", f"Found {len(lines)} paths")
-
-                # Show interesting findings
-                interesting = [l for l in lines if any(x in l.lower() for x in
-                    ["admin", "backup", "config", "upload", "api", "login", "dashboard"])]
-                if interesting:
-                    Console.finding("WEB", "Interesting paths:")
-                    for path in interesting[:10]:
-                        print(f"    {path}")
+        elif returncode == TIMEOUT_RC:
+            Console.warning("Gobuster timed out, parsing partial results...")
         else:
-            Console.error(f"Gobuster failed: {stderr}")
+            Console.error(f"Gobuster failed (rc={returncode}): {stderr}")
+
+        # Always try to parse the output file (partial results from timeouts
+        # are still valuable).
+        if output_file.exists():
+            with open(output_file) as f:
+                results = f.read()
+
+            # Count findings
+            lines = [l for l in results.strip().split("\n") if l.strip()]
+            Console.finding("WEB", f"Found {len(lines)} paths")
+
+            # Show interesting findings
+            interesting = [l for l in lines if any(x in l.lower() for x in
+                ["admin", "backup", "config", "upload", "api", "login", "dashboard"])]
+            if interesting:
+                Console.finding("WEB", "Interesting paths:")
+                for path in interesting[:10]:
+                    print(f"    {path}")
 
     def _get_extensions(self) -> list[str]:
         """Determine file extensions based on detected technology."""
@@ -580,7 +585,7 @@ class WebRecon:
                         severity="medium",
                     ))
 
-    def _print_summary(self):
+    def summarize(self):
         """Print web recon summary."""
         Console.header("Web Recon Summary")
 

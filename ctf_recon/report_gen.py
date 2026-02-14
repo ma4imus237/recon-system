@@ -14,11 +14,12 @@ from pathlib import Path
 
 import re
 
+from .base import ReconModule
 from .config import Config, SERVICE_PORTS, WEB_PORTS, WORDLISTS
 from .utils import Console, Finding, ReconSession, safe_write_file
 
 
-class ReportGenerator:
+class ReportGenerator(ReconModule):
     """
     Generate reports in Markdown, HTML, and PDF formats.
 
@@ -27,6 +28,10 @@ class ReportGenerator:
       - report.html — self-contained HTML with dark theme
       - report.pdf  — printable PDF via xhtml2pdf (optional)
     """
+
+    MODULE_NAME = "Report"
+    REQUIRED_TOOLS = []
+    OUTPUT_SUBDIR = "report"
 
     # Files that are noise or already processed in other report sections
     _EXCLUDED_PATTERNS = [
@@ -57,11 +62,7 @@ class ReportGenerator:
     }
 
     def __init__(self, config: Config, session: ReconSession):
-        self.config = config
-        self.session = session
-        self.target = config.target or session.target
-        self.output_dir = session.output_dir / "report"
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        super().__init__(config, session)
 
         # Scan subdirectories to collect tool outputs from
         self._scan_dirs = ["nmap", "web", "linux", "windows", "ad", "post_exploit", "autorecon"]

@@ -8,6 +8,7 @@ Covers SMB, RPC, WinRM, MSSQL, and RDP.
 import re
 from pathlib import Path
 
+from .base import ReconModule
 from .config import Config, NMAP_SCRIPTS, TOOLS, TIMEOUTS
 from .utils import (
     Console,
@@ -21,19 +22,19 @@ from .utils import (
 )
 
 
-class WindowsRecon:
+class WindowsRecon(ReconModule):
     """
     Windows-specific reconnaissance.
 
     Performs service enumeration for common Windows services.
     """
 
+    MODULE_NAME = "Windows Recon"
+    REQUIRED_TOOLS = ["nmap", "smbclient", "smbmap"]
+    OUTPUT_SUBDIR = "windows"
+
     def __init__(self, config: Config, session: ReconSession):
-        self.config = config
-        self.session = session
-        self.target = config.target
-        self.output_dir = session.output_dir / "windows"
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        super().__init__(config, session)
 
     def run(self) -> ReconSession:
         """Run Windows-specific reconnaissance."""
@@ -62,7 +63,7 @@ class WindowsRecon:
             self._enum_rdp()
 
         # Print summary
-        self._print_summary()
+        self.summarize()
 
         # Save session
         self.session.save()
@@ -118,37 +119,32 @@ class WindowsRecon:
         self._check_smb_vulns()
 
     def _check_null_session(self):
-        """Check for null session access."""
-        # Try smbclient with null session
-        command = ["smbclient", "-N", "-L", f"//{self.target}"]
-        returncode, stdout, stderr = run_command(command, timeout=30)
-
-        if returncode == 0:
-            self.session.add_finding(Finding(
-                category="smb",
-                title="SMB Null Session Allowed",
-                description="Null session access is permitted",
-                severity="medium",
-            ))
-            Console.success("Null session access ALLOWED!")
-
-            self.session.add_credential(Credential(
-                username="",
-                password="",
-                source="smb-null-session",
-                valid=True
-            ))
-        else:
-            Console.info("Null session access denied")
-
-        # Also try smbmap
+        """Check for null session access via smbmap."""
         command = ["smbmap", "-H", self.target, "-u", "", "-p", ""]
         returncode, stdout, stderr = run_command(command, timeout=30)
 
         if returncode == 0 and stdout:
-            # Save output
             smbmap_file = self.output_dir / "smbmap_null.txt"
             safe_write_file(smbmap_file, stdout)
+
+            # Check if any shares are listed (not just header)
+            if "READ" in stdout or "WRITE" in stdout or "NO ACCESS" in stdout:
+                self.session.add_finding(Finding(
+                    category="smb",
+                    title="SMB Null Session Allowed",
+                    description="Null session access is permitted (shares visible)",
+                    severity="medium",
+                ))
+                Console.success("Null session access ALLOWED!")
+
+                self.session.add_credential(Credential(
+                    username="",
+                    password="",
+                    source="smb-null-session",
+                    valid=True,
+                ))
+        else:
+            Console.info("Null session access denied")
 
     def _enum_smb_shares(self):
         """Enumerate SMB shares."""
@@ -228,14 +224,15 @@ class WindowsRecon:
         else:
             Console.info("RID cycling failed or returned no results")
 
-        # Also try enum4linux-ng
-        Console.info("Running enum4linux-ng...")
-        enum_file = self.output_dir / "enum4linux.txt"
-        command = ["enum4linux-ng", "-A", self.target, "-oA", str(self.output_dir / "enum4linux")]
-        returncode, stdout, stderr = run_command(command, timeout=300)
+        # enum4linux-ng is slow (300s+); only run in interactive mode
+        if self.config.interactive:
+            Console.info("Running enum4linux-ng...")
+            enum_file = self.output_dir / "enum4linux.txt"
+            command = ["enum4linux-ng", "-A", self.target, "-oA", str(self.output_dir / "enum4linux")]
+            returncode, stdout, stderr = run_command(command, timeout=300)
 
-        if returncode == 0:
-            Console.success(f"enum4linux output saved to {self.output_dir}/enum4linux.*")
+            if returncode == 0:
+                Console.success(f"enum4linux output saved to {self.output_dir}/enum4linux.*")
 
     def _check_smb_vulns(self):
         """Check for SMB vulnerabilities."""
@@ -461,19 +458,6 @@ class WindowsRecon:
 
         # Note: BlueKeep requires specific script, this is a placeholder
         Console.info("Manual check recommended: Use rdp_scanner for BlueKeep")
-
-    def _print_summary(self):
-        """Print enumeration summary."""
-        print_module_summary("Windows Recon Summary", self.session)
-
-        # Windows-specific attack vector hints
-        Console.subheader("Potential Attack Vectors")
-        if any(f.severity == "critical" for f in self.session.findings):
-            Console.warning("Critical vulnerabilities found - exploit immediately")
-        if self.session.is_ad:
-            Console.info("AD environment - run AD recon module")
-        if any(f.category == "winrm" for f in self.session.findings):
-            Console.info("WinRM available - can get shell with valid creds")
 
 
 def run_windows_recon(session: ReconSession, interactive: bool = True) -> ReconSession:

@@ -63,7 +63,8 @@ def _parse_service_file(fpath: Path, session: ReconSession) -> None:
 
     try:
         content = fpath.read_text(errors="replace")
-    except Exception:
+    except (OSError, IOError) as e:
+        Console.warning(f"Could not read {fpath.name}: {e}")
         return
 
     if not content.strip():
@@ -96,6 +97,10 @@ def _parse_service_file(fpath: Path, session: ReconSession) -> None:
         _parse_redis(content, session, fpath.name)
     elif "nfs" in name or "showmount" in name:
         _parse_nfs(content, session, fpath.name)
+    elif "snmp" in name:
+        _parse_snmp(content, session, fpath.name)
+    elif "rmi" in name:
+        _parse_rmi(content, session, fpath.name)
 
 
 # ---------------------------------------------------------------------------
@@ -745,7 +750,8 @@ def _parse_nmap_txt(fpath: Path, session: ReconSession) -> None:
     """Parse top-level nmap .txt files for additional findings."""
     try:
         content = fpath.read_text(errors="replace")
-    except Exception:
+    except (OSError, IOError) as e:
+        Console.warning(f"Could not read {fpath.name}: {e}")
         return
 
     lower = content.lower()
@@ -764,3 +770,68 @@ def _parse_nmap_txt(fpath: Path, session: ReconSession) -> None:
     hostname_match = re.search(r"Service Info: Host:\s*(\S+)", content)
     if hostname_match and not session.hostname:
         session.hostname = hostname_match.group(1).rstrip(";")
+
+
+# ---------------------------------------------------------------------------
+# SNMP Parser
+# ---------------------------------------------------------------------------
+
+def _parse_snmp(content: str, session: ReconSession, source: str) -> None:
+    """Parse SNMP scan output for findings."""
+    lower = content.lower()
+
+    # Check for public community access
+    if "public" in lower and ("snmpv2" in lower or "sysdescr" in lower):
+        session.add_finding(Finding(
+            category="snmp",
+            title="SNMP Public Community Accessible",
+            description="SNMP responds to 'public' community string",
+            severity="high",
+        ))
+
+    # System description
+    sys_match = re.search(r"sysDescr\.0 = STRING: (.+)", content)
+    if sys_match:
+        session.add_finding(Finding(
+            category="snmp",
+            title=f"SNMP System: {sys_match.group(1).strip()[:80]}",
+            description=f"System description via SNMP: {sys_match.group(1).strip()}",
+            severity="info",
+        ))
+
+    # Running processes
+    processes = re.findall(
+        r'hrSWRunName\.\d+ = STRING: "?(.+?)"?\s*$', content, re.MULTILINE
+    )
+    if processes:
+        unique = sorted(set(processes))
+        session.add_finding(Finding(
+            category="snmp",
+            title=f"SNMP Processes ({len(unique)})",
+            description=f"Running processes: {', '.join(unique[:10])}",
+            severity="medium",
+            data={"processes": unique[:50]},
+        ))
+
+
+# ---------------------------------------------------------------------------
+# Java RMI Parser
+# ---------------------------------------------------------------------------
+
+def _parse_rmi(content: str, session: ReconSession, source: str) -> None:
+    """Parse Java RMI scan output for findings."""
+    if "rmi-dumpregistry" in content.lower():
+        session.add_finding(Finding(
+            category="rmi",
+            title="Java RMI Registry Dump",
+            description="RMI registry is accessible",
+            severity="high",
+        ))
+
+    if "VULNERABLE" in content:
+        session.add_finding(Finding(
+            category="rmi",
+            title="RMI Classloader Vulnerability",
+            description="RMI classloader may allow remote code execution",
+            severity="critical",
+        ))

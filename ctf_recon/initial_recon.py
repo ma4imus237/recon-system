@@ -6,6 +6,7 @@ Port scanning and service detection using nmap.
 
 from pathlib import Path
 
+from .base import ReconModule
 from .config import Config, AD_INDICATOR_PORTS, WEB_PORTS
 from .utils import (
     Console,
@@ -18,7 +19,7 @@ from .utils import (
 )
 
 
-class InitialRecon:
+class InitialRecon(ReconModule):
     """
     Initial reconnaissance phase.
 
@@ -26,12 +27,12 @@ class InitialRecon:
     next steps in the recon process.
     """
 
+    MODULE_NAME = "Initial Recon"
+    REQUIRED_TOOLS = ["nmap"]
+    OUTPUT_SUBDIR = "nmap"
+
     def __init__(self, config: Config, session: ReconSession):
-        self.config = config
-        self.session = session
-        self.target = config.target
-        self.output_dir = session.output_dir / "nmap"
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        super().__init__(config, session)
 
     def run(self) -> ReconSession:
         """Run the complete initial recon phase."""
@@ -275,6 +276,16 @@ class InitialRecon:
         if 6379 in open_ports:
             recommendations.append("Redis detected - check for unauthenticated access")
 
+        # Additional services
+        if 161 in open_ports:
+            recommendations.append("SNMP detected - community string enumeration")
+        if 1099 in open_ports:
+            recommendations.append("Java RMI detected - check for deserialization attacks")
+        if 2375 in open_ports or 2376 in open_ports:
+            recommendations.append("Docker API detected - check for unauthenticated access")
+        if 9200 in open_ports or 9300 in open_ports:
+            recommendations.append("Elasticsearch detected - check for unauthenticated access")
+
         # Email services
         mail_ports = [25, 110, 143, 465, 587, 993, 995]
         if any(p in open_ports for p in mail_ports):
@@ -302,6 +313,11 @@ class InitialRecon:
         # Check for AD
         if self.session.is_ad:
             modules.append("ad")
+
+        # Check for additional services (SNMP, RMI, Docker, Elasticsearch)
+        services_ports = [161, 1099, 2375, 2376, 9200, 9300]
+        if any(p in self.session.get_open_ports() for p in services_ports):
+            modules.append("services")
 
         return modules
 

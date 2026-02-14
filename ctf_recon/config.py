@@ -63,6 +63,12 @@ SERVICE_PORTS = {
     "redis": [6379],
     "mongodb": [27017],
 
+    # Additional services
+    "snmp": [161, 162],
+    "rmi": [1099],
+    "docker": [2375, 2376],
+    "elasticsearch": [9200, 9300],
+
     # Kerberos / AD
     "kerberos": [88],
     "kpasswd": [464],
@@ -91,9 +97,9 @@ WEB_PORTS = [80, 443, 8080, 8000, 8443, 8888]
 
 # Timeout constants (seconds)
 TIMEOUTS = {
-    "quick": 15,
-    "standard": 60,
-    "extended": 120,
+    "quick": 30,
+    "standard": 120,
+    "extended": 300,
     "scan": 600,
     "long_scan": 1200,
 }
@@ -106,17 +112,30 @@ def _sanitize_dirname(name: str) -> str:
 
 
 @dataclass
+class RuntimeContext:
+    """Runtime context: credentials, shell access, and domain info.
+
+    Separated from static scan configuration so that credential state
+    can evolve independently during a session.
+    """
+
+    domain: Optional[str] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+    hash: Optional[str] = None
+    shell_type: str = ""  # ssh, winrm (auto-detect if empty)
+    ssh_key: Optional[str] = None  # Path to SSH private key
+
+
+@dataclass
 class Config:
     """Main configuration class for recon session."""
 
     # Target information
     target: str = ""
-    domain: Optional[str] = None
 
-    # Credentials (if discovered or provided)
-    username: Optional[str] = None
-    password: Optional[str] = None
-    hash: Optional[str] = None
+    # Runtime context (credentials, shell access, domain)
+    runtime: RuntimeContext = field(default_factory=RuntimeContext)
 
     # Output settings
     output_dir: Path = field(default_factory=lambda: Path("results"))
@@ -126,10 +145,6 @@ class Config:
     # Scan settings
     scan_udp: bool = False
     aggressive: bool = False
-
-    # Post-exploitation
-    shell_type: str = ""  # ssh, winrm (auto-detect if empty)
-    ssh_key: Optional[str] = None  # Path to SSH private key
 
     # Rate limiting
     nmap_rate: int = 5000  # --min-rate for nmap
@@ -141,6 +156,55 @@ class Config:
 
     # Report settings
     generate_pdf: bool = True
+
+    # Backward-compatible properties for runtime context fields
+    @property
+    def domain(self) -> Optional[str]:
+        return self.runtime.domain
+
+    @domain.setter
+    def domain(self, value: Optional[str]) -> None:
+        self.runtime.domain = value
+
+    @property
+    def username(self) -> Optional[str]:
+        return self.runtime.username
+
+    @username.setter
+    def username(self, value: Optional[str]) -> None:
+        self.runtime.username = value
+
+    @property
+    def password(self) -> Optional[str]:
+        return self.runtime.password
+
+    @password.setter
+    def password(self, value: Optional[str]) -> None:
+        self.runtime.password = value
+
+    @property
+    def hash(self) -> Optional[str]:
+        return self.runtime.hash
+
+    @hash.setter
+    def hash(self, value: Optional[str]) -> None:
+        self.runtime.hash = value
+
+    @property
+    def shell_type(self) -> str:
+        return self.runtime.shell_type
+
+    @shell_type.setter
+    def shell_type(self, value: str) -> None:
+        self.runtime.shell_type = value
+
+    @property
+    def ssh_key(self) -> Optional[str]:
+        return self.runtime.ssh_key
+
+    @ssh_key.setter
+    def ssh_key(self, value: Optional[str]) -> None:
+        self.runtime.ssh_key = value
 
     def __post_init__(self):
         """Initialize output directory structure."""
@@ -179,6 +243,9 @@ TOOLS = {
     "kerbrute": "/usr/bin/kerbrute",
     "rpcclient": "/usr/bin/rpcclient",
     "ldapsearch": "/usr/bin/ldapsearch",
+    "snmpwalk": "/usr/bin/snmpwalk",
+    "snmp-check": "/usr/bin/snmp-check",
+    "onesixtyone": "/usr/bin/onesixtyone",
 
     # Impacket tools
     "GetNPUsers": "impacket-GetNPUsers",
@@ -199,6 +266,7 @@ MODULE_TOOLS = {
     "report": [],
     "post_exploit": [],
     "autorecon": ["autorecon"],
+    "services": ["nmap"],
 }
 
 
@@ -206,13 +274,26 @@ def check_tools(module: str) -> list[str]:
     """
     Check which required tools for a module are missing.
 
+    Tries the plugin registry first (REQUIRED_TOOLS on the class),
+    then falls back to the static MODULE_TOOLS dict.
+
     Args:
-        module: Module name (initial, linux, windows, web, ad)
+        module: Module name (initial, linux, windows, web, ad, services, ...)
 
     Returns:
         List of missing tool names (empty if all present)
     """
-    required = MODULE_TOOLS.get(module, [])
+    # Try registry first for dynamic lookup
+    try:
+        from .base import get_module_class
+        cls = get_module_class(module)
+        if cls is not None:
+            required = cls.REQUIRED_TOOLS
+        else:
+            required = MODULE_TOOLS.get(module, [])
+    except ImportError:
+        required = MODULE_TOOLS.get(module, [])
+
     missing = []
     for tool in required:
         path = TOOLS.get(tool, tool)
@@ -234,4 +315,6 @@ NMAP_SCRIPTS = {
     "rdp": "rdp-ntlm-info,rdp-enum-encryption",
     "nfs": "nfs-ls,nfs-showmount,nfs-statfs",
     "dns": "dns-zone-transfer,dns-nsid",
+    "snmp": "snmp-info,snmp-brute,snmp-processes,snmp-win32-software,snmp-interfaces,snmp-netstat",
+    "rmi": "rmi-dumpregistry,rmi-vuln-classloader",
 }

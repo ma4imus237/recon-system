@@ -18,8 +18,9 @@ import os
 import sys
 from pathlib import Path
 
-from ctf_recon.config import Config, WEB_PORTS, check_tools
-from ctf_recon.utils import Console, ReconSession, Credential, validate_target
+from ctf_recon.config import Config, RuntimeContext, WEB_PORTS, check_tools
+from ctf_recon.utils import Console, ReconSession, Credential, validate_target, run_modules_parallel
+from ctf_recon.base import get_module_class
 from ctf_recon.initial_recon import InitialRecon
 from ctf_recon.linux_recon import LinuxRecon
 from ctf_recon.windows_recon import WindowsRecon
@@ -28,6 +29,7 @@ from ctf_recon.report_gen import ReportGenerator
 from ctf_recon.post_exploit import PostExploit
 from ctf_recon.autorecon_adapter import AutoReconAdapter
 from ctf_recon.findings_extractor import extract_all_findings
+from ctf_recon.services_recon import ServicesRecon
 
 
 def parse_args() -> argparse.Namespace:
@@ -53,7 +55,7 @@ Examples:
     # Module selection (no AD — handled by separate script)
     parser.add_argument(
         "-m", "--module",
-        choices=["initial", "linux", "windows", "web", "post_exploit", "report", "all"],
+        choices=["initial", "linux", "windows", "web", "services", "post_exploit", "report", "all"],
         default="all",
         help="Module to run (default: all). AD is handled separately.",
     )
@@ -79,6 +81,7 @@ Examples:
     parser.add_argument("--proxy", help="HTTP proxy (e.g., http://127.0.0.1:8080)")
     parser.add_argument("--ssh-key", help="Path to SSH private key for post-exploitation")
     parser.add_argument("--shell-type", choices=["ssh", "winrm"], default="", help="Shell type for post-exploit")
+    parser.add_argument("--parallel", action="store_true", help="Run enumeration modules in parallel (experimental)")
 
     return parser.parse_args()
 
@@ -100,15 +103,17 @@ def load_or_create_session(args: argparse.Namespace) -> tuple[Config, ReconSessi
 
         config = Config(
             target=session.target,
-            domain=args.domain or session.domain,
-            username=args.user,
-            password=args.password,
+            runtime=RuntimeContext(
+                domain=args.domain or session.domain,
+                username=args.user,
+                password=args.password,
+                shell_type=args.shell_type,
+                ssh_key=args.ssh_key,
+            ),
             output_dir=output_dir,
             interactive=not args.batch,
             scan_udp=args.udp,
             verbose=args.verbose,
-            shell_type=args.shell_type,
-            ssh_key=args.ssh_key,
             autorecon_timeout=args.autorecon_timeout,
             autorecon_extra_args=args.autorecon_args,
             max_scans=args.max_scans,
@@ -129,15 +134,17 @@ def load_or_create_session(args: argparse.Namespace) -> tuple[Config, ReconSessi
 
     config = Config(
         target=args.target,
-        domain=args.domain,
-        username=args.user,
-        password=args.password,
+        runtime=RuntimeContext(
+            domain=args.domain,
+            username=args.user,
+            password=args.password,
+            shell_type=args.shell_type,
+            ssh_key=args.ssh_key,
+        ),
         output_dir=output_dir,
         interactive=not args.batch,
         scan_udp=args.udp,
         verbose=args.verbose,
-        shell_type=args.shell_type,
-        ssh_key=args.ssh_key,
         autorecon_timeout=args.autorecon_timeout,
         autorecon_extra_args=args.autorecon_args,
         max_scans=args.max_scans,
@@ -191,6 +198,11 @@ def _suggest_modules(session: ReconSession) -> list[str]:
         if wp in open_ports:
             modules.append("web")
             break
+
+    # Additional services (SNMP, RMI, Docker, Elasticsearch)
+    services_ports = [161, 1099, 2375, 2376, 9200, 9300]
+    if any(p in open_ports for p in services_ports):
+        modules.append("services")
 
     return modules
 
@@ -255,13 +267,41 @@ def run_full(config: Config, session: ReconSession, args: argparse.Namespace) ->
         if choice == "3":
             suggested = []
         elif choice == "2":
-            available = ["linux", "windows", "web"]
+            available = ["linux", "windows", "web", "services"]
             Console.info("Available: " + ", ".join(available))
             selected = Console.prompt("Enter modules (comma-separated)").split(",")
             suggested = [m.strip() for m in selected if m.strip() in available]
 
+    # Resolve modules to run (with interactive confirmation)
+    modules_to_run: list[tuple[type, dict]] = []
     for module in suggested:
-        _run_deep_module(module, config, session, args)
+        cls = get_module_class(module)
+        if cls is None:
+            # Fallback for unknown modules
+            _run_deep_module(module, config, session, args)
+            continue
+        kwargs: dict = {}
+        if module == "web":
+            kwargs["port"] = _detect_web_port(session, args.port)
+
+        if config.interactive:
+            label = cls.MODULE_NAME or module
+            if not Console.confirm(f"Run {label}?"):
+                continue
+
+        modules_to_run.append((cls, kwargs))
+
+    # Run modules — parallel or sequential
+    if getattr(args, "parallel", False) and len(modules_to_run) > 1:
+        Console.info(f"Running {len(modules_to_run)} modules in parallel...")
+        run_modules_parallel(modules_to_run, config, session)
+    else:
+        for cls, kwargs in modules_to_run:
+            missing = check_tools(cls.MODULE_NAME.lower().replace(" recon", "").replace(" ", "_"))
+            if missing:
+                Console.warning(f"Missing tools for {cls.MODULE_NAME}: {', '.join(missing)}")
+            Console.info(f"Running {cls.MODULE_NAME}...")
+            cls(config, session, **kwargs).run()
 
     # ---------------------------------------------------------------
     # Phase 4: POST-EXPLOITATION — if credentials available
@@ -332,6 +372,13 @@ def _run_deep_module(module: str, config: Config, session: ReconSession, args: a
                 port = _detect_web_port(session, args.port)
                 WebRecon(config, session, port=port).run()
 
+        case "services":
+            if not config.interactive:
+                Console.info("Running Services enumeration...")
+                ServicesRecon(config, session).run()
+            elif Console.confirm("Run Services recon (SNMP, RMI, Docker, etc.)?"):
+                ServicesRecon(config, session).run()
+
 
 def run_module(module: str, config: Config, session: ReconSession, args: argparse.Namespace) -> None:
     """Run a specific module or the full workflow."""
@@ -372,6 +419,12 @@ def run_module(module: str, config: Config, session: ReconSession, args: argpars
                 InitialRecon(config, session).run()
             port = _detect_web_port(session, args.port)
             WebRecon(config, session, port=port).run()
+
+        case "services":
+            if not session.ports:
+                Console.warning("No port data — running initial scan first...")
+                InitialRecon(config, session).run()
+            ServicesRecon(config, session).run()
 
         case "post_exploit":
             PostExploit(config, session).run()

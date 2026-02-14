@@ -8,13 +8,19 @@ import ipaddress
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+
+# Sentinel return code for timed-out commands (distinct from generic -1 errors)
+TIMEOUT_RC = -2
 
 
 class Colors:
@@ -226,34 +232,40 @@ class ReconSession:
     # Suggested next steps
     next_steps: list[str] = field(default_factory=list)
 
+    def __post_init__(self):
+        self._lock = threading.Lock()
+
     def add_port(self, port_info: PortInfo):
         """Add a discovered port (dedup on port+protocol)."""
-        if any(p.port == port_info.port and p.protocol == port_info.protocol for p in self.ports):
-            return
-        self.ports.append(port_info)
+        with self._lock:
+            if any(p.port == port_info.port and p.protocol == port_info.protocol for p in self.ports):
+                return
+            self.ports.append(port_info)
 
     def add_credential(self, cred: Credential):
         """Add a discovered credential (dedup on username+password+domain)."""
-        if any(c.username == cred.username and c.password == cred.password
-               and c.domain == cred.domain for c in self.credentials):
-            return
-        self.credentials.append(cred)
-        Console.success(f"Credential found: {cred}")
+        with self._lock:
+            if any(c.username == cred.username and c.password == cred.password
+                   and c.domain == cred.domain for c in self.credentials):
+                return
+            self.credentials.append(cred)
+            Console.success(f"Credential found: {cred}")
 
     def add_finding(self, finding: Finding):
         """Add a security finding (dedup on category+title)."""
-        if any(f.category == finding.category and f.title == finding.title for f in self.findings):
-            return
-        self.findings.append(finding)
-        severity_colors = {
-            "info": Colors.BLUE,
-            "low": Colors.GREEN,
-            "medium": Colors.YELLOW,
-            "high": Colors.RED,
-            "critical": Colors.RED + Colors.BOLD,
-        }
-        color = severity_colors.get(finding.severity, Colors.WHITE)
-        print(f"{color}[{finding.severity.upper()}]{Colors.RESET} {finding.title}")
+        with self._lock:
+            if any(f.category == finding.category and f.title == finding.title for f in self.findings):
+                return
+            self.findings.append(finding)
+            severity_colors = {
+                "info": Colors.BLUE,
+                "low": Colors.GREEN,
+                "medium": Colors.YELLOW,
+                "high": Colors.RED,
+                "critical": Colors.RED + Colors.BOLD,
+            }
+            color = severity_colors.get(finding.severity, Colors.WHITE)
+            print(f"{color}[{finding.severity.upper()}]{Colors.RESET} {finding.title}")
 
     def add_note(self, note: str):
         """Add a manual note."""
@@ -275,6 +287,13 @@ class ReconSession:
     def save(self):
         """Save session to JSON file atomically (write to temp, then rename)."""
         session_file = self.output_dir / "session.json"
+        # Backup existing session before overwrite
+        backup_file = self.output_dir / "session.json.bak"
+        if session_file.exists():
+            try:
+                shutil.copy2(session_file, backup_file)
+            except OSError:
+                pass  # Best-effort backup
         data = {
             "version": 1,
             "target": self.target,
@@ -324,8 +343,22 @@ class ReconSession:
     @classmethod
     def load(cls, session_file: Path) -> "ReconSession":
         """Load session from JSON file, filtering unknown keys for resilience."""
-        with open(session_file) as f:
-            data = json.load(f)
+        try:
+            with open(session_file) as f:
+                data = json.load(f)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Corrupt session file {session_file}: {e}") from e
+
+        # Validate required fields
+        if not data.get("target"):
+            raise ValueError(f"Session file {session_file} missing required field 'target'")
+        if not data.get("timestamp"):
+            raise ValueError(f"Session file {session_file} missing required field 'timestamp'")
+
+        # Version compatibility
+        file_version = data.get("version", 0)
+        if file_version > 1:
+            Console.warning(f"Session file version {file_version} is newer than expected; some fields may be ignored")
 
         session = cls(
             target=data["target"],
@@ -483,11 +516,11 @@ def run_command(
         return result.returncode, result.stdout, result.stderr
     except subprocess.TimeoutExpired:
         Console.error(f"Command timed out after {timeout}s: {' '.join(command)}")
-        return -1, "", "Timeout"
+        return TIMEOUT_RC, "", "Timeout"
     except FileNotFoundError:
         Console.error(f"Command not found: {command[0]}")
         return -1, "", f"Command not found: {command[0]}"
-    except Exception as e:
+    except (OSError, subprocess.SubprocessError) as e:
         Console.error(f"Error running command: {e}")
         return -1, "", str(e)
 
@@ -522,6 +555,40 @@ def run_nmap_scripts(
     if extra_args:
         command = command[:-1] + extra_args + [target]
     return run_command(command, timeout=timeout)
+
+
+def banner_grab(host: str, port: int, timeout: int = 5, send_data: bytes = b"") -> str:
+    """
+    Grab a service banner from a host:port via raw socket.
+
+    Args:
+        host: Target IP or hostname
+        port: Target port number
+        timeout: Socket timeout in seconds
+        send_data: Optional bytes to send before reading (e.g. HTTP request)
+
+    Returns:
+        The banner string, or empty string on failure.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        if send_data:
+            sock.sendall(send_data)
+        banner = sock.recv(4096).decode(errors="replace").strip()
+        return banner
+    except socket.timeout:
+        Console.warning(f"Banner grab timed out: {host}:{port}")
+        return ""
+    except ConnectionRefusedError:
+        Console.warning(f"Connection refused: {host}:{port}")
+        return ""
+    except OSError as e:
+        Console.warning(f"Banner grab failed for {host}:{port}: {e}")
+        return ""
+    finally:
+        sock.close()
 
 
 def print_module_summary(
@@ -614,10 +681,8 @@ def parse_nmap_xml(xml_file: Path) -> list[PortInfo]:
                     extra_info=extra,
                 ))
 
-    except ET.ParseError as e:
-        Console.error(f"Failed to parse nmap XML: {e}")
-    except Exception as e:
-        Console.error(f"Error reading nmap output: {e}")
+    except (ET.ParseError, OSError) as e:
+        Console.error(f"Failed to parse nmap XML {xml_file}: {e}")
 
     return ports
 
@@ -697,3 +762,34 @@ def detect_ad_environment(ports: list[PortInfo]) -> bool:
         return True
 
     return False
+
+
+def run_modules_parallel(
+    modules: list[tuple[type, dict]],
+    config,
+    session: ReconSession,
+    max_workers: int = 3,
+) -> None:
+    """Run multiple ReconModule subclasses in parallel.
+
+    Args:
+        modules: List of (ModuleClass, kwargs) tuples
+        config: Config instance
+        session: Shared ReconSession (thread-safe)
+        max_workers: Maximum concurrent modules
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {}
+        for cls, kwargs in modules:
+            future = pool.submit(cls(config, session, **kwargs).run)
+            futures[future] = cls.MODULE_NAME
+
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                future.result()
+                Console.success(f"{name} completed")
+            except Exception as e:
+                Console.error(f"{name} failed: {e}")

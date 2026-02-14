@@ -6,15 +6,16 @@ Covers SSH, FTP, NFS, SMTP, DNS, and database services.
 """
 
 import re
-import socket
 from pathlib import Path
 
+from .base import ReconModule
 from .config import Config, NMAP_SCRIPTS, WORDLISTS, TIMEOUTS, _sanitize_dirname
 from .utils import (
     Console,
     ReconSession,
     Finding,
     Credential,
+    banner_grab,
     run_command,
     run_nmap_scripts,
     safe_write_file,
@@ -23,19 +24,19 @@ from .utils import (
 )
 
 
-class LinuxRecon:
+class LinuxRecon(ReconModule):
     """
     Linux-specific reconnaissance.
 
     Performs service enumeration for common Linux services.
     """
 
+    MODULE_NAME = "Linux Recon"
+    REQUIRED_TOOLS = ["nmap"]
+    OUTPUT_SUBDIR = "linux"
+
     def __init__(self, config: Config, session: ReconSession):
-        self.config = config
-        self.session = session
-        self.target = config.target
-        self.output_dir = session.output_dir / "linux"
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        super().__init__(config, session)
 
     def run(self) -> ReconSession:
         """Run Linux-specific reconnaissance."""
@@ -75,7 +76,7 @@ class LinuxRecon:
             self._enum_mongodb()
 
         # Print summary
-        self._print_summary()
+        self.summarize()
 
         # Save session
         self.session.save()
@@ -88,16 +89,9 @@ class LinuxRecon:
 
         # Banner grab
         Console.info("Grabbing SSH banner...")
-        sock = None
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(5)
-            sock.connect((self.target, 22))
-            banner = sock.recv(1024).decode().strip()
-
+        banner = banner_grab(self.target, 22)
+        if banner:
             Console.finding("SSH", f"Banner: {banner}")
-
-            # Parse version with separate major/minor capture groups
             if "OpenSSH" in banner:
                 version_match = re.search(r"OpenSSH[_\s](\d+)\.(\d+)", banner)
                 if version_match:
@@ -105,15 +99,7 @@ class LinuxRecon:
                     minor = int(version_match.group(2))
                     version = f"{major}.{minor}"
                     Console.finding("SSH", f"OpenSSH Version: {version}")
-
-                    # Check for known vulnerable versions
                     self._check_ssh_vulns(major, minor, banner)
-
-        except Exception as e:
-            Console.error(f"Failed to grab SSH banner: {e}")
-        finally:
-            if sock:
-                sock.close()
 
         # SSH algorithm enumeration via nmap
         Console.info("Checking SSH algorithms...")
@@ -423,32 +409,19 @@ class LinuxRecon:
         Console.info("Checking Redis for unauthenticated access...")
 
         # Try to connect without auth
-        sock = None
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(5)
-            sock.connect((self.target, 6379))
-            sock.send(b"INFO\r\n")
-            response = sock.recv(4096).decode()
-
-            if "redis_version" in response:
-                self.session.add_finding(Finding(
-                    category="redis",
-                    title="Redis Unauthenticated Access",
-                    description="Redis allows unauthenticated access - potential RCE",
-                    severity="critical",
-                ))
-                Console.success("Redis allows unauthenticated access!")
-
-                # Save info
-                redis_file = self.output_dir / "redis_info.txt"
-                safe_write_file(redis_file, response)
-
-        except Exception as e:
-            Console.info(f"Redis requires authentication or is not accessible: {e}")
-        finally:
-            if sock:
-                sock.close()
+        response = banner_grab(self.target, 6379, send_data=b"INFO\r\n")
+        if response and "redis_version" in response:
+            self.session.add_finding(Finding(
+                category="redis",
+                title="Redis Unauthenticated Access",
+                description="Redis allows unauthenticated access - potential RCE",
+                severity="critical",
+            ))
+            Console.success("Redis allows unauthenticated access!")
+            redis_file = self.output_dir / "redis_info.txt"
+            safe_write_file(redis_file, response)
+        else:
+            Console.info(f"Redis requires authentication or is not accessible")
 
     def _enum_mongodb(self):
         """Enumerate MongoDB service."""
@@ -457,8 +430,8 @@ class LinuxRecon:
         Console.info("Checking MongoDB for unauthenticated access...")
 
         # Try to list databases
-        command = ["mongosh", "--host", self.target, "--eval", "db.adminCommand('listDatabases')", "--quiet"]
-        returncode, stdout, stderr = run_command(command, timeout=15)
+        command = ["mongosh", "--host", self.target, "--eval", "db.adminCommand('listDatabases')", "--quiet", "--norc"]
+        returncode, stdout, stderr = run_command(command, timeout=30)
 
         if returncode == 0 and "databases" in stdout:
             self.session.add_finding(Finding(
@@ -474,10 +447,6 @@ class LinuxRecon:
             safe_write_file(mongo_file, stdout)
         else:
             Console.info("MongoDB requires authentication")
-
-    def _print_summary(self):
-        """Print enumeration summary."""
-        print_module_summary("Linux Recon Summary", self.session)
 
 
 def run_linux_recon(session: ReconSession, interactive: bool = True) -> ReconSession:

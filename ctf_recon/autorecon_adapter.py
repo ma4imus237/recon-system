@@ -181,8 +181,8 @@ class AutoReconAdapter:
             # Wait with timeout
             returncode = process.wait(timeout=self.timeout)
 
-            stdout_thread.join(timeout=5)
-            stderr_thread.join(timeout=5)
+            stdout_thread.join(timeout=30)
+            stderr_thread.join(timeout=30)
 
             # Save AutoRecon console output
             if stdout_lines:
@@ -262,7 +262,7 @@ class AutoReconAdapter:
 
                 # Extract hostname from nmap XML <hostnames> element
                 self._extract_hostname_from_xml(xml_path)
-            except Exception as e:
+            except (ET.ParseError, OSError) as e:
                 Console.warning(f"Failed to parse {xml_name}: {e}")
 
         # Also parse per-service nmap XMLs (tcp22/xml/, tcp80/xml/, etc.)
@@ -278,7 +278,7 @@ class AutoReconAdapter:
                     for port_info in ports:
                         if port_info.state in _OPEN_STATES:
                             self.session.add_port(port_info)
-                except Exception:
+                except (ET.ParseError, OSError):
                     pass
 
         if parsed_count > 0:
@@ -304,7 +304,7 @@ class AutoReconAdapter:
                             parts = name.split(".")
                             self.session.domain = ".".join(parts[1:]) if len(parts) > 2 else parts[-1]
                             Console.info(f"Domain from nmap XML: {self.session.domain}")
-        except Exception:
+        except (ET.ParseError, OSError):
             pass
 
     def _parse_patterns_log(self, scan_dir: Path) -> None:
@@ -315,7 +315,7 @@ class AutoReconAdapter:
 
         try:
             content = patterns_file.read_text(errors="replace")
-        except Exception:
+        except (OSError, IOError):
             return
 
         findings_added = 0
@@ -366,7 +366,7 @@ class AutoReconAdapter:
 
         try:
             content = manual_file.read_text(errors="replace")
-        except Exception:
+        except (OSError, IOError):
             return
 
         steps_added = 0
@@ -390,7 +390,7 @@ class AutoReconAdapter:
 
         try:
             content = commands_file.read_text(errors="replace")
-        except Exception:
+        except (OSError, IOError):
             return
 
         # Extract key events from commands log
