@@ -1,0 +1,36 @@
+# CTF Recon Automation - Python Dependencies
+# Most tools are system binaries that come pre-installed on Kali Linux 2025
+
+# No external Python packages required - uses only stdlib
+# The tool wraps the following Kali system tools:
+#
+# Core Tools (apt install):
+#   - nmap
+#   - gobuster
+#   - smbclient
+#   - smbmap
+#   - enum4linux-ng
+#   - crackmapexec
+#   - whatweb
+#   - nikto
+#   - wpscan
+#   - kerbrute
+#   - rpcclient
+#   - ldap-utils (ldapsearch)
+#
+# Impacket Suite (pip install impacket):
+#   - impacket-GetNPUsers
+#   - impacket-GetUserSPNs
+#   - impacket-secretsdump
+#   - impacket-psexec
+#
+# BloodHound (pip install bloodhound):
+#   - bloodhound-python
+#
+# Optional for hash cracking:
+#   - hashcat
+#   - john
+
+# If running outside Kali, install these Python packages:
+# impacket>=0.11.0
+# bloodhound>=1.6.0
