@@ -599,9 +599,238 @@ class ReportGenerator(ReconModule):
                     "commands": [step],
                 })
 
+        # --- Recon System commands (mapped to recon phases) ---
+        self._add_recon_commands(playbook, valid_creds)
+
         # Sort by priority
         playbook.sort(key=lambda x: x["priority"])
         return playbook
+
+    def _add_recon_commands(self, playbook: list[dict], valid_creds: list):
+        """
+        Add recon system commands to the playbook, mapped to recon phases.
+
+        Phase 1: Initial / Full Scan
+        Phase 2: OS-specific enumeration (Linux / Windows)
+        Phase 3: Web enumeration (per port)
+        Phase 4: AD enumeration (domain enum, attacks, credential propagation)
+        Phase 5: Services / Post-Exploit
+        """
+        target = self.target
+        session_dir = self.session.output_dir.name
+        open_ports = self.session.get_open_ports()
+        finding_cats = {f.category.lower() for f in self.session.findings}
+        domain = self.session.domain or ""
+
+        # ── Phase 1: Full Scan ────────────────────────────────────────
+        if not getattr(self.config, "full_scan", False):
+            playbook.append({
+                "priority": 3,
+                "title": "Recon Phase 1: Re-run with Full Scan",
+                "description": "Full scan uses larger wordlists, UDP top 100, VHost enumeration, Nikto, feroxbuster.",
+                "commands": [
+                    f"python recon_system.py -t {target} --full --batch --resume {session_dir}",
+                ],
+            })
+
+        # ── Phase 2: OS-specific recon ────────────────────────────────
+        linux_cats = {"ssh", "ftp", "nfs", "smtp", "dns", "mysql", "redis", "mongodb", "postgresql"}
+        windows_cats = {"smb", "rpc", "winrm", "mssql", "rdp"}
+        is_windows = self.session.os_type == "windows" or any(p in open_ports for p in [135, 139, 445])
+        is_linux = self.session.os_type == "linux" or (not is_windows and self.session.os_type == "unknown")
+
+        if is_linux and not (linux_cats & finding_cats):
+            playbook.append({
+                "priority": 2,
+                "title": "Recon Phase 2: Linux Enumeration",
+                "description": "Enumerate SSH, FTP, NFS, SMTP, DNS, MySQL, Redis, PostgreSQL, MongoDB.",
+                "commands": [
+                    f"python recon_system.py -t {target} -m linux --batch --resume {session_dir}",
+                ],
+            })
+
+        if is_windows and not (windows_cats & finding_cats):
+            playbook.append({
+                "priority": 2,
+                "title": "Recon Phase 2: Windows Enumeration",
+                "description": "Enumerate SMB shares/users, RPC, WinRM, MSSQL, RDP.",
+                "commands": [
+                    f"python recon_system.py -t {target} -m windows --batch --resume {session_dir}",
+                ],
+            })
+
+        # ── Phase 3: Web enumeration (per port) ──────────────────────
+        web_ports_open = [p for p in open_ports if p in WEB_PORTS]
+        if web_ports_open and "web" not in finding_cats:
+            port_str = ", ".join(str(p) for p in web_ports_open)
+            playbook.append({
+                "priority": 2,
+                "title": f"Recon Phase 3: Web Enumeration (ports {port_str})",
+                "description": "Directory brute-force, technology fingerprint, form/input discovery, CMS detection.",
+                "commands": [
+                    f"python recon_system.py -t {target} -m web --batch --resume {session_dir}",
+                ],
+            })
+        elif web_ports_open and "web" in finding_cats and not getattr(self.config, "full_scan", False):
+            # Web was done but not in full mode
+            port_str = ", ".join(str(p) for p in web_ports_open)
+            playbook.append({
+                "priority": 3,
+                "title": f"Recon Phase 3: Deep Web Scan (ports {port_str})",
+                "description": "Re-run web module with --full for feroxbuster, VHost enum, Nikto, large wordlists.",
+                "commands": [
+                    f"python recon_system.py -t {target} -m web --full --batch --resume {session_dir}",
+                ],
+            })
+
+        # ── Phase 4: Active Directory ─────────────────────────────────
+        ad_indicator_ports = {88, 389, 636, 3268, 3269}
+        is_ad_env = self.session.is_ad or domain or (ad_indicator_ports & set(open_ports))
+
+        if is_ad_env:
+            ad_cats = {"ldap", "kerberos", "ad", "bloodhound"}
+            dc_ip = target  # DC is typically the primary target in AD mode
+
+            # 4a: Basic domain enumeration (anonymous / null)
+            if not (ad_cats & finding_cats):
+                domain_flag = f" --domain {domain}" if domain else ""
+                playbook.append({
+                    "priority": 2,
+                    "title": "Recon Phase 4a: AD Domain Enumeration",
+                    "description": f"LDAP anonymous enum, RPC null session, DNS, user discovery for {domain or 'unknown domain'}.",
+                    "commands": [
+                        f"python ad_system.py --dc {dc_ip}{domain_flag} -m enum --batch",
+                        f"python ad_system.py --dc {dc_ip}{domain_flag} -m users --batch",
+                    ],
+                })
+
+            # 4b: AS-REP Roasting (no creds needed)
+            if domain and "asrep" not in " ".join(f.title.lower() for f in self.session.findings):
+                playbook.append({
+                    "priority": 2,
+                    "title": "Recon Phase 4b: AS-REP Roasting",
+                    "description": f"Find accounts without Kerberos pre-authentication in {domain}.",
+                    "commands": [
+                        f"python ad_system.py --dc {dc_ip} --domain {domain} -m asrep --batch",
+                        "# Crack hashes: hashcat -m 18200 asrep_hashes.txt /usr/share/wordlists/rockyou.txt",
+                    ],
+                })
+
+            # 4c: With valid creds — Kerberoast + BloodHound
+            ad_cred = next(
+                (c for c in valid_creds if c.username and (c.password or c.hash)),
+                None,
+            )
+            if ad_cred and domain:
+                if ad_cred.password:
+                    auth = f"-u {ad_cred.username} --password '{ad_cred.password}'"
+                else:
+                    auth = f"-u {ad_cred.username} --hash '{ad_cred.hash}'"
+
+                kerberoast_done = any("kerberoast" in f.title.lower() for f in self.session.findings)
+                bloodhound_done = any("bloodhound" in f.title.lower() for f in self.session.findings)
+
+                if not kerberoast_done:
+                    playbook.append({
+                        "priority": 1,
+                        "title": f"Recon Phase 4c: Kerberoasting ({ad_cred.username})",
+                        "description": "Extract service ticket hashes for offline cracking.",
+                        "commands": [
+                            f"python ad_system.py --dc {dc_ip} --domain {domain} -m kerberoast {auth} --batch",
+                            "# Crack: hashcat -m 13100 kerberoast_hashes.txt /usr/share/wordlists/rockyou.txt",
+                        ],
+                    })
+
+                if not bloodhound_done:
+                    playbook.append({
+                        "priority": 1,
+                        "title": f"Recon Phase 4c: BloodHound Collection ({ad_cred.username})",
+                        "description": "Collect AD graph data for attack path analysis.",
+                        "commands": [
+                            f"python ad_system.py --dc {dc_ip} --domain {domain} -m bloodhound {auth} --batch",
+                            "# Import: bloodhound-python or upload ZIP to BloodHound GUI",
+                        ],
+                    })
+
+            # 4d: Password spray (needs user list)
+            users_file = self.session.output_dir / "ad" / "valid_users.txt"
+            if domain and users_file.exists():
+                domain_prefix = domain.split(".")[0].capitalize()
+                playbook.append({
+                    "priority": 2,
+                    "title": "Recon Phase 4d: Password Spray",
+                    "description": f"Spray common passwords against discovered {domain} users.",
+                    "commands": [
+                        f"python ad_system.py --dc {dc_ip} --domain {domain} -m spray --password 'Password1' --batch",
+                        f"python ad_system.py --dc {dc_ip} --domain {domain} -m spray --password '{domain_prefix}1' --batch",
+                        f"python ad_system.py --dc {dc_ip} --domain {domain} -m spray --password 'Welcome1' --batch",
+                        f"python ad_system.py --dc {dc_ip} --domain {domain} -m spray --password 'Season+Year (e.g. Winter2025)' --batch",
+                    ],
+                })
+
+            # 4e: Full AD workflow with member servers (if creds + multi-target)
+            if ad_cred and domain:
+                playbook.append({
+                    "priority": 2,
+                    "title": "Recon Phase 4e: Full AD Workflow (multi-target)",
+                    "description": "Complete AD recon: DC scan, domain enum, attacks, credential propagation to member servers.",
+                    "commands": [
+                        f"python ad_system.py --dc {dc_ip} --domain {domain} {auth} --full --batch",
+                        f"# With member servers:",
+                        f"# python ad_system.py --dc {dc_ip} --domain {domain} --targets <IP2>,<IP3> {auth} --full --batch",
+                    ],
+                })
+
+        # ── Phase 5: Services + Post-Exploit ──────────────────────────
+        # Non-standard service enumeration
+        common_ports = set()
+        for ports_list in SERVICE_PORTS.values():
+            common_ports.update(ports_list)
+        common_ports.update(WEB_PORTS)
+        unusual_ports = [p for p in open_ports if p not in common_ports]
+        if unusual_ports:
+            port_str = ", ".join(str(p) for p in unusual_ports[:10])
+            playbook.append({
+                "priority": 3,
+                "title": f"Recon Phase 5: Service Enumeration (ports {port_str})",
+                "description": "Enumerate non-standard services (SNMP, Docker, Elasticsearch, etc.).",
+                "commands": [
+                    f"python recon_system.py -t {target} -m services --batch --resume {session_dir}",
+                ],
+            })
+
+        # Post-exploitation — suggest when shell access is likely
+        has_shell_access = valid_creds and (22 in open_ports or 5985 in open_ports or 5986 in open_ports)
+        post_exploit_cats = {"privesc", "post_exploit", "post-exploit"}
+        if has_shell_access and not (post_exploit_cats & finding_cats):
+            cred = valid_creds[0]
+            shell_cmds = []
+            if 22 in open_ports:
+                shell_cmds.append(
+                    f"python recon_system.py -t {target} -m post_exploit --batch --resume {session_dir}"
+                    f" -u {cred.username} --password '{cred.password}' --shell-type ssh"
+                )
+            if 5985 in open_ports or 5986 in open_ports:
+                shell_cmds.append(
+                    f"python recon_system.py -t {target} -m post_exploit --batch --resume {session_dir}"
+                    f" -u {cred.username} --password '{cred.password}' --shell-type winrm"
+                )
+            playbook.append({
+                "priority": 2,
+                "title": "Recon Phase 5: Post-Exploitation Enumeration",
+                "description": "Automated privilege escalation checks, credential harvesting, persistence opportunities.",
+                "commands": shell_cmds,
+            })
+
+        # Report regeneration (always useful as last step)
+        playbook.append({
+            "priority": 3,
+            "title": "Recon: Regenerate Report",
+            "description": "Re-generate report after additional enumeration or exploitation.",
+            "commands": [
+                f"python recon_system.py --resume {session_dir} -m report --batch",
+            ],
+        })
 
     # ------------------------------------------------------------------
     # Markdown builder
