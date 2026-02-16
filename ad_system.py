@@ -24,6 +24,7 @@ from ctf_recon.utils import (
     validate_target,
     validate_domain,
     set_logger,
+    fix_ownership,
 )
 from ctf_recon.logger import ReconLogger
 from ctf_recon.initial_recon import InitialRecon
@@ -444,6 +445,7 @@ def main():
 
         # Final save
         session.save()
+        fix_ownership(session.output_dir)
         Console.success(f"Session saved to {session.output_dir}/session.json")
 
     except KeyboardInterrupt:

@@ -13,6 +13,7 @@ from .utils import (
     ReconSession,
     PortInfo,
     run_command,
+    fix_ownership,
     parse_nmap_xml,
     detect_os,
     detect_ad_environment,
@@ -110,14 +111,15 @@ class InitialRecon(ReconModule):
         command = [
             "nmap",
             "-p-",  # All ports
-            "-sS",  # SYN scan
+            "-sS",  # SYN scan (needs root)
             "--min-rate", str(self.config.nmap_rate),
             "-oA", str(output_base),
             self.target,
         ]
 
         Console.info(f"Running: {' '.join(command)}")
-        returncode, stdout, stderr = run_command(command, timeout=1200)  # 20 min timeout
+        returncode, stdout, stderr = run_command(command, timeout=1200, sudo=True)  # 20 min timeout
+        fix_ownership(self.output_dir)  # Fix root-owned nmap output files
 
         if returncode == 0:
             xml_file = Path(f"{output_base}.xml")
@@ -173,16 +175,16 @@ class InitialRecon(ReconModule):
         output_base = self.output_dir / "udp"
 
         command = [
-            "sudo", "nmap",
-            "-sU",  # UDP scan
+            "nmap",
+            "-sU",  # UDP scan (needs root)
             "--top-ports", str(top_ports),
             "-oA", str(output_base),
             self.target,
         ]
 
         Console.info(f"Running: {' '.join(command)}")
-        Console.warning("UDP scan requires root privileges")
-        returncode, stdout, stderr = run_command(command, timeout=600)
+        returncode, stdout, stderr = run_command(command, timeout=600, sudo=True)
+        fix_ownership(self.output_dir)  # Fix root-owned nmap output files
 
         if returncode == 0:
             xml_file = Path(f"{output_base}.xml")

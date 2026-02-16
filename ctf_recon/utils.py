@@ -516,10 +516,50 @@ def safe_write_file(filepath: Path, content: str) -> bool:
         return False
 
 
+def _is_root() -> bool:
+    """Check if the current process is running as root."""
+    return os.geteuid() == 0
+
+
+def fix_ownership(path: Path):
+    """Fix file/directory ownership after a sudo command.
+
+    When a tool runs via sudo, its output files are owned by root.
+    This resets them to the real user (SUDO_UID/SUDO_GID) so the
+    session directory stays accessible without sudo.
+    """
+    if _is_root():
+        # Already root — nothing to fix
+        return
+    uid = os.environ.get("SUDO_UID")
+    gid = os.environ.get("SUDO_GID")
+    if not uid:
+        # Not running under sudo — files already owned by us
+        return
+    uid, gid = int(uid), int(gid or uid)
+    p = Path(path)
+    if p.is_file():
+        try:
+            os.chown(p, uid, gid)
+        except OSError:
+            pass
+    elif p.is_dir():
+        for f in p.rglob("*"):
+            try:
+                os.chown(f, uid, gid)
+            except OSError:
+                pass
+        try:
+            os.chown(p, uid, gid)
+        except OSError:
+            pass
+
+
 def run_command(
     command: list[str],
     timeout: int = 300,
     capture_output: bool = True,
+    sudo: bool = False,
 ) -> tuple[int, str, str]:
     """
     Run a shell command and return (returncode, stdout, stderr).
@@ -528,11 +568,17 @@ def run_command(
         command: Command as list of arguments
         timeout: Timeout in seconds
         capture_output: Whether to capture output
+        sudo: Prepend 'sudo' if not already root
 
     Returns:
         Tuple of (returncode, stdout, stderr)
     """
     import time as _time
+
+    # Prepend sudo if requested and not already root
+    if sudo and not _is_root() and command[0] != "sudo":
+        command = ["sudo"] + command
+
     cmd_str = " ".join(command)
     start = _time.monotonic()
 

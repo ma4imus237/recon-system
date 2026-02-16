@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 from ctf_recon.config import Config, RuntimeContext, WEB_PORTS, check_tools
-from ctf_recon.utils import Console, ReconSession, Credential, validate_target, run_modules_parallel, set_logger
+from ctf_recon.utils import Console, ReconSession, Credential, validate_target, run_modules_parallel, set_logger, fix_ownership
 from ctf_recon.logger import ReconLogger
 from ctf_recon.base import get_module_class
 from ctf_recon.initial_recon import InitialRecon
@@ -494,6 +494,10 @@ def main():
 
         # Final save
         session.save()
+
+        # Fix ownership if any sudo commands were run (nmap SYN/UDP)
+        fix_ownership(session.output_dir)
+
         Console.success(f"Session saved to {session.output_dir}/session.json")
 
     except KeyboardInterrupt:
