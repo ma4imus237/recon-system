@@ -65,7 +65,17 @@ class ReportGenerator(ReconModule):
         super().__init__(config, session)
 
         # Scan subdirectories to collect tool outputs from
-        self._scan_dirs = ["nmap", "web", "linux", "windows", "ad", "post_exploit", "autorecon"]
+        self._scan_dirs = [
+            "nmap", "web", "linux", "windows", "ad", "services",
+            "post_exploit", "autorecon",
+            # AD multi-target structure
+            "dc",
+        ]
+        # Dynamically add member_* directories for AD sessions
+        if session.output_dir.is_dir():
+            for d in sorted(session.output_dir.iterdir()):
+                if d.is_dir() and d.name.startswith("member_"):
+                    self._scan_dirs.append(d.name)
 
     def run(self) -> ReconSession:
         """Orchestrate report generation: Markdown + HTML + PDF."""
@@ -194,6 +204,16 @@ class ReportGenerator(ReconModule):
                 except Exception:
                     continue
 
+        # Include recon.log (session log) if it exists
+        log_file = base / "recon.log"
+        if log_file.is_file():
+            try:
+                content = log_file.read_text(errors="replace")
+                if content.strip():
+                    outputs["recon.log"] = content
+            except Exception:
+                pass
+
         return outputs
 
     def _get_statistics(self) -> dict:
@@ -218,6 +238,8 @@ class ReportGenerator(ReconModule):
             "hostname": self.session.hostname,
             "domain": self.session.domain,
             "is_ad": self.session.is_ad,
+            "scan_mode": "full" if getattr(self.config, "full_scan", False) else "standard",
+            "log_level": getattr(self.config, "log_level", "info"),
             "total_ports": len(self.session.ports),
             "total_findings": len(self.session.findings),
             "total_credentials": len(self.session.credentials),
@@ -255,7 +277,16 @@ class ReportGenerator(ReconModule):
             display = self._get_tool_display_name(rel_path)
 
             # Determine group
-            if filename.startswith("_quick_tcp_nmap") or filename.startswith("_full_tcp_nmap"):
+            if rel_path == "recon.log":
+                group = "Session Log"
+            elif rel_path.startswith("dc/") or "/dc/" in rel_path:
+                group = "DC Enumeration"
+            elif re.match(r"member_[^/]+/", rel_path):
+                # Extract member server name: member_10_10_10_2/... -> "Member Server: 10.10.10.2"
+                member_dir = rel_path.split("/")[0]
+                member_ip = member_dir.replace("member_", "").replace("_", ".")
+                group = f"Member Server: {member_ip}"
+            elif filename.startswith("_quick_tcp_nmap") or filename.startswith("_full_tcp_nmap"):
                 group = "Port Scans"
             elif re.match(r"tcp_\d+_", filename):
                 # Extract port and service: tcp_22_ssh_nmap.txt -> port 22, service ssh
@@ -265,6 +296,8 @@ class ReportGenerator(ReconModule):
                     group = f"Service: tcp/{port} — {svc.upper()}"
                 else:
                     group = "Other Outputs"
+            elif rel_path.startswith("services/") or "/services/" in rel_path:
+                group = "Services Enumeration"
             elif rel_path.startswith("web/") or "/web/" in rel_path:
                 group = "Web Enumeration"
             elif rel_path.startswith("linux/") or "/linux/" in rel_path:
@@ -296,8 +329,16 @@ class ReportGenerator(ReconModule):
                 return (2, "b")
             if name == "Windows Enumeration":
                 return (2, "c")
-            if name == "Active Directory":
+            if name == "Services Enumeration":
                 return (2, "d")
+            if name == "Active Directory":
+                return (2, "e")
+            if name == "DC Enumeration":
+                return (2, "f")
+            if name.startswith("Member Server:"):
+                return (2, f"g-{name}")
+            if name == "Session Log":
+                return (4, "")
             return (3, name)
 
         sorted_groups = sorted(group_order, key=sort_key)
@@ -591,6 +632,8 @@ class ReportGenerator(ReconModule):
             lines.append(f"- **Domain:** {self.session.domain}")
         if self.session.is_ad:
             lines.append("- **Environment:** Active Directory")
+        scan_mode = "Full Scan" if getattr(self.config, "full_scan", False) else "Standard"
+        lines.append(f"- **Scan Mode:** {scan_mode}")
         # OS detection findings
         for f in self.session.findings:
             if f.category == "nmap" and "os detection" in f.title.lower():
@@ -799,6 +842,7 @@ class ReportGenerator(ReconModule):
 <tr><td>Hostname</td><td>{escape(self.session.hostname) or '<em>unknown</em>'}</td></tr>
 <tr><td>Domain</td><td>{escape(self.session.domain) or '<em>unknown</em>'}</td></tr>
 <tr><td>Active Directory</td><td>{'Yes' if self.session.is_ad else 'No'}</td></tr>
+<tr><td>Scan Mode</td><td>{'Full Scan' if getattr(self.config, 'full_scan', False) else 'Standard'}</td></tr>
 </table>\n"""
         # OS detection details
         os_findings = [f for f in self.session.findings if f.category == "nmap" and "os detection" in f.title.lower()]
@@ -1237,6 +1281,7 @@ document.querySelectorAll('.pwd-mask').forEach(function(el) {
     <tr><td>Hostname</td><td>{escape(self.session.hostname) or '<em>unknown</em>'}</td></tr>
     <tr><td>Domain</td><td>{escape(self.session.domain) or '<em>unknown</em>'}</td></tr>
     <tr><td>Active Directory</td><td>{'Yes' if self.session.is_ad else 'No'}</td></tr>
+    <tr><td>Scan Mode</td><td>{'Full Scan' if getattr(self.config, 'full_scan', False) else 'Standard'}</td></tr>
     {f'<tr><td>OS Detail</td><td>{os_detail}</td></tr>' if os_detail else ''}
 </tbody>
 </table>
