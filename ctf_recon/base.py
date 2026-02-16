@@ -86,8 +86,12 @@ def discover_modules() -> dict[str, type[ReconModule]]:
     ):
         try:
             module = importlib.import_module(modname)
-        except Exception:
-            # Skip broken / unimportable submodules without crashing.
+        except Exception as exc:
+            # Log the error instead of silently swallowing it.
+            from .utils import get_logger
+            logger = get_logger()
+            if logger:
+                logger.module_import_error(modname, str(exc))
             continue
 
         for _attr_name, obj in inspect.getmembers(module, inspect.isclass):

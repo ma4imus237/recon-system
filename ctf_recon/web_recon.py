@@ -55,7 +55,12 @@ class WebRecon(ReconModule):
         self._fingerprint_technology()
 
         # Phase 3: Directory enumeration
-        if self.config.interactive:
+        if self.config.full_scan:
+            Console.info("Full-scan mode: using large wordlist for directory enumeration")
+            self._enumerate_directories(WORDLISTS["directory_large"])
+            Console.info("Full-scan mode: running feroxbuster (recursive)...")
+            self._enumerate_directories_ferox(WORDLISTS["directory_large"])
+        elif self.config.interactive:
             wordlist_choice = Console.menu(
                 "Select wordlist for directory enumeration:",
                 [
@@ -81,13 +86,19 @@ class WebRecon(ReconModule):
         # Phase 5: Additional checks
         self._check_common_files()
 
-        # Phase 6: VHOST enumeration (optional)
-        if self.config.interactive:
+        # Phase 6: VHOST enumeration
+        if self.config.full_scan:
+            Console.info("Full-scan mode: running VHOST enumeration with baseline filter...")
+            self._enumerate_vhosts_filtered()
+        elif self.config.interactive:
             if Console.confirm("Run VHOST enumeration?", default=False):
                 self._enumerate_vhosts()
 
-        # Phase 7: Vulnerability scanning (optional)
-        if self.config.interactive:
+        # Phase 7: Vulnerability scanning
+        if self.config.full_scan:
+            Console.info("Full-scan mode: running Nikto scan...")
+            self._run_nikto()
+        elif self.config.interactive:
             if Console.confirm("Run Nikto vulnerability scan?", default=False):
                 self._run_nikto()
 
@@ -187,10 +198,18 @@ class WebRecon(ReconModule):
                                     if isinstance(info, dict):
                                         version = info.get("version", [""])[0] if info.get("version") else ""
                                     self.technologies[name] = version
-                        except json.JSONDecodeError:
+                        except json.JSONDecodeError as e:
+                            from .utils import get_logger
+                            logger = get_logger()
+                            if logger:
+                                logger.parse_error("whatweb-line", str(e))
                             continue
             except (json.JSONDecodeError, OSError, KeyError) as e:
                 Console.error(f"Failed to parse WhatWeb output: {e}")
+                from .utils import get_logger
+                logger = get_logger()
+                if logger:
+                    logger.parse_error("whatweb", str(e))
 
             # Print detected technologies
             if self.technologies:
@@ -523,6 +542,83 @@ class WebRecon(ReconModule):
         if found:
             files_file = self.output_dir / "common_files.txt"
             safe_write_file(files_file, "\n".join(found))
+
+    def _enumerate_directories_ferox(self, wordlist: str):
+        """Recursive directory enumeration with feroxbuster (full-scan mode)."""
+        Console.subheader("Recursive Directory Enumeration (feroxbuster)")
+
+        if not Path(wordlist).exists():
+            Console.error(f"Wordlist not found: {wordlist}")
+            return
+
+        output_file = self.output_dir / f"feroxbuster_{self.port}.txt"
+        command = [
+            "feroxbuster",
+            "-u", self.base_url,
+            "-w", wordlist,
+            "-o", str(output_file),
+            "-t", "50",
+            "--no-state",
+        ]
+
+        # Add extensions
+        extensions = self._get_extensions()
+        if extensions:
+            command.extend(["-x", ",".join(extensions)])
+
+        if self.ssl:
+            command.append("-k")
+
+        Console.info(f"Running feroxbuster on {self.base_url}...")
+        returncode, stdout, stderr = run_command(command, timeout=900)
+
+        if returncode == 0:
+            Console.success(f"Feroxbuster complete. Results saved to {output_file}")
+        elif returncode == TIMEOUT_RC:
+            Console.warning("Feroxbuster timed out, partial results may be available")
+        else:
+            Console.warning(f"Feroxbuster finished with rc={returncode}")
+
+    def _enumerate_vhosts_filtered(self):
+        """VHOST enumeration with baseline response filtering (full-scan mode)."""
+        Console.info("Getting baseline response size for VHOST filtering...")
+
+        hostname = self.session.hostname or self.target
+        # Get baseline response size for a random unlikely hostname
+        command = [
+            "curl", "-s", "-k", "-o", "/dev/null", "-w", "%{size_download}",
+            "-H", f"Host: unlikely-random-vhost-baseline-test.{hostname}",
+            self.base_url,
+        ]
+        rc, stdout, _ = run_command(command, timeout=10)
+        baseline_size = stdout.strip() if rc == 0 else ""
+
+        wordlist = WORDLISTS.get("subdomains_small", "")
+        if not Path(wordlist).exists():
+            Console.error(f"Wordlist not found: {wordlist}")
+            return
+
+        output_file = self.output_dir / f"vhosts_{self.port}.txt"
+        command = [
+            "gobuster", "vhost",
+            "-u", self.base_url,
+            "-w", wordlist,
+            "-o", str(output_file),
+            "-t", "50",
+        ]
+
+        if baseline_size and baseline_size.isdigit():
+            command.extend(["--exclude-length", baseline_size])
+            Console.info(f"Filtering baseline response size: {baseline_size} bytes")
+
+        if self.ssl:
+            command.append("-k")
+
+        Console.info("Running VHOST enumeration...")
+        returncode, stdout, stderr = run_command(command, timeout=600)
+
+        if returncode == 0:
+            Console.success(f"VHOST enumeration complete. Results saved to {output_file}")
 
     def _enumerate_vhosts(self):
         """Enumerate virtual hosts."""

@@ -43,7 +43,10 @@ class InitialRecon(ReconModule):
         self._quick_tcp_scan()
 
         # Phase 2: Full TCP scan
-        if self.config.interactive:
+        if self.config.full_scan:
+            Console.info("Full-scan mode: running full TCP scan...")
+            self._full_tcp_scan()
+        elif self.config.interactive:
             if Console.confirm("Run full TCP port scan (all 65535 ports)?"):
                 Console.info("Starting full TCP scan...")
                 self._full_tcp_scan()
@@ -51,8 +54,11 @@ class InitialRecon(ReconModule):
             Console.info("Starting full TCP scan...")
             self._full_tcp_scan()
 
-        # Phase 3: UDP scan (optional)
-        if self.config.scan_udp:
+        # Phase 3: UDP scan
+        if self.config.full_scan:
+            Console.info("Full-scan mode: running UDP scan (top 100 ports)...")
+            self._udp_scan(top_ports=100)
+        elif self.config.scan_udp:
             Console.info("Starting UDP scan (top 20 ports)...")
             self._udp_scan()
         elif self.config.interactive:
@@ -162,14 +168,14 @@ class InitialRecon(ReconModule):
                         self.session.add_port(port)
                         Console.success(f"Found: {port}")
 
-    def _udp_scan(self):
-        """UDP scan of top 20 ports."""
+    def _udp_scan(self, top_ports: int = 20):
+        """UDP scan of top N ports."""
         output_base = self.output_dir / "udp"
 
         command = [
             "sudo", "nmap",
             "-sU",  # UDP scan
-            "--top-ports", "20",
+            "--top-ports", str(top_ports),
             "-oA", str(output_base),
             self.target,
         ]

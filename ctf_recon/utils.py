@@ -22,6 +22,20 @@ from typing import Optional
 # Sentinel return code for timed-out commands (distinct from generic -1 errors)
 TIMEOUT_RC = -2
 
+# Global logger instance — set via set_logger() at session start
+_logger = None
+
+
+def set_logger(logger):
+    """Set the global ReconLogger instance for Console + run_command integration."""
+    global _logger
+    _logger = logger
+
+
+def get_logger():
+    """Get the current global logger (may be None)."""
+    return _logger
+
 
 class Colors:
     """ANSI color codes for terminal output."""
@@ -63,21 +77,29 @@ class Console:
     def info(message: str, prefix: str = "*"):
         """Print info message."""
         print(f"{Colors.BLUE}[{prefix}]{Colors.RESET} {message}")
+        if _logger:
+            _logger.info(message)
 
     @staticmethod
     def success(message: str, prefix: str = "+"):
         """Print success message."""
         print(f"{Colors.GREEN}[{prefix}]{Colors.RESET} {message}")
+        if _logger:
+            _logger.log("success", message)
 
     @staticmethod
     def warning(message: str, prefix: str = "!"):
         """Print warning message."""
         print(f"{Colors.YELLOW}[{prefix}]{Colors.RESET} {message}")
+        if _logger:
+            _logger.warning(message)
 
     @staticmethod
     def error(message: str, prefix: str = "-"):
         """Print error message."""
         print(f"{Colors.RED}[{prefix}]{Colors.RESET} {message}")
+        if _logger:
+            _logger.error(message)
 
     @staticmethod
     def question(message: str, prefix: str = "?"):
@@ -88,6 +110,8 @@ class Console:
     def finding(service: str, message: str):
         """Print a finding for a specific service."""
         print(f"{Colors.CYAN}[{service}]{Colors.RESET} {message}")
+        if _logger:
+            _logger.finding(service, message)
 
     @staticmethod
     def header(title: str):
@@ -96,6 +120,8 @@ class Console:
         print(f"\n{Colors.BOLD}{Colors.CYAN}{line}")
         print(f"  {title}")
         print(f"{line}{Colors.RESET}\n")
+        if _logger:
+            _logger.phase_start(title)
 
     @staticmethod
     def subheader(title: str):
@@ -506,6 +532,10 @@ def run_command(
     Returns:
         Tuple of (returncode, stdout, stderr)
     """
+    import time as _time
+    cmd_str = " ".join(command)
+    start = _time.monotonic()
+
     try:
         result = subprocess.run(
             command,
@@ -513,15 +543,41 @@ def run_command(
             text=True,
             timeout=timeout,
         )
+        duration = _time.monotonic() - start
+        stderr_stripped = result.stderr.strip() if result.stderr else ""
+
+        # Log command execution
+        if _logger:
+            _logger.command(
+                cmd=cmd_str,
+                returncode=result.returncode,
+                stdout_len=len(result.stdout) if result.stdout else 0,
+                stderr=stderr_stripped,
+                duration_s=duration,
+            )
+
+        # Print stderr on non-zero return code
+        if result.returncode != 0 and stderr_stripped:
+            Console.warning(f"stderr: {stderr_stripped[:200]}")
+
         return result.returncode, result.stdout, result.stderr
     except subprocess.TimeoutExpired:
-        Console.error(f"Command timed out after {timeout}s: {' '.join(command)}")
+        duration = _time.monotonic() - start
+        Console.error(f"Command timed out after {timeout}s: {cmd_str}")
+        if _logger:
+            _logger.command(cmd=cmd_str, returncode=TIMEOUT_RC, stdout_len=0, stderr="Timeout", duration_s=duration)
         return TIMEOUT_RC, "", "Timeout"
     except FileNotFoundError:
+        duration = _time.monotonic() - start
         Console.error(f"Command not found: {command[0]}")
+        if _logger:
+            _logger.command(cmd=cmd_str, returncode=-1, stdout_len=0, stderr=f"Command not found: {command[0]}", duration_s=duration)
         return -1, "", f"Command not found: {command[0]}"
     except (OSError, subprocess.SubprocessError) as e:
+        duration = _time.monotonic() - start
         Console.error(f"Error running command: {e}")
+        if _logger:
+            _logger.command(cmd=cmd_str, returncode=-1, stdout_len=0, stderr=str(e), duration_s=duration)
         return -1, "", str(e)
 
 

@@ -110,7 +110,10 @@ class WindowsRecon(ReconModule):
         self._enum_smb_shares()
 
         # User Enumeration via RID cycling
-        if self.config.interactive:
+        if self.config.full_scan:
+            Console.info("Full-scan mode: running RID cycling + enum4linux-ng...")
+            self._enum_smb_users()
+        elif self.config.interactive:
             if Console.confirm("Attempt user enumeration via RID cycling?", default=True):
                 self._enum_smb_users()
 
@@ -224,8 +227,8 @@ class WindowsRecon(ReconModule):
         else:
             Console.info("RID cycling failed or returned no results")
 
-        # enum4linux-ng is slow (300s+); only run in interactive mode
-        if self.config.interactive:
+        # enum4linux-ng: run in full-scan mode or interactive mode
+        if self.config.full_scan or self.config.interactive:
             Console.info("Running enum4linux-ng...")
             enum_file = self.output_dir / "enum4linux.txt"
             command = ["enum4linux-ng", "-A", self.target, "-oA", str(self.output_dir / "enum4linux")]
@@ -383,8 +386,11 @@ class WindowsRecon(ReconModule):
             if version_match:
                 Console.finding("MSSQL", f"Version: {version_match.group(1)}")
 
-        # Interactive: Try default credentials
-        if self.config.interactive:
+        # Default credential testing
+        if self.config.full_scan:
+            Console.info("Full-scan mode: testing MSSQL default credentials...")
+            self._test_mssql_creds()
+        elif self.config.interactive:
             if Console.confirm("Test MSSQL default credentials?", default=False):
                 self._test_mssql_creds()
 

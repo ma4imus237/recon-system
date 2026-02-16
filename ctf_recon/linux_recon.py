@@ -110,8 +110,11 @@ class LinuxRecon(ReconModule):
         if returncode == 0:
             Console.success(f"SSH enumeration saved to {output_file}")
 
-        # Interactive: User enumeration
-        if self.config.interactive:
+        # User enumeration
+        if self.config.full_scan:
+            Console.info("Full-scan mode: running SSH user enumeration...")
+            self._ssh_user_enum()
+        elif self.config.interactive:
             if Console.confirm("Attempt SSH user enumeration (requires wordlist)?", default=False):
                 self._ssh_user_enum()
 
@@ -308,10 +311,14 @@ class LinuxRecon(ReconModule):
                     severity="low",
                 ))
 
-        # Interactive: User enumeration
-        if self.config.interactive:
+        # User enumeration
+        if self.config.full_scan:
+            Console.info("Full-scan mode: SMTP user enumeration...")
+            Console.warning(f"Manual step: smtp-user-enum -M VRFY -U users.txt -t {self.target}")
+            self.session.add_note("SMTP user enumeration requested (full-scan)")
+        elif self.config.interactive:
             if Console.confirm("Attempt SMTP user enumeration?", default=False):
-                Console.warning("Manual step: smtp-user-enum -M VRFY -U users.txt -t {target}")
+                Console.warning(f"Manual step: smtp-user-enum -M VRFY -U users.txt -t {self.target}")
                 self.session.add_note("SMTP user enumeration requested")
 
     def _enum_dns(self):

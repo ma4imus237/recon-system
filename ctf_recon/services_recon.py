@@ -260,8 +260,11 @@ class ServicesRecon(ReconModule):
                 safe_write_file(
                     self.output_dir / "docker_version.json", stdout
                 )
-            except (json.JSONDecodeError, KeyError):
-                pass
+            except (json.JSONDecodeError, KeyError) as e:
+                from .utils import get_logger
+                logger = get_logger()
+                if logger:
+                    logger.parse_error("docker-version", str(e))
 
         # List containers
         command = [
@@ -286,8 +289,11 @@ class ServicesRecon(ReconModule):
                         severity="high",
                         data={"count": len(containers)},
                     ))
-            except (json.JSONDecodeError, KeyError):
-                pass
+            except (json.JSONDecodeError, KeyError) as e:
+                from .utils import get_logger
+                logger = get_logger()
+                if logger:
+                    logger.parse_error("docker-containers", str(e))
 
         # List images
         command = [
@@ -343,8 +349,11 @@ class ServicesRecon(ReconModule):
                     severity="high",
                     data={"version": version, "cluster": cluster},
                 ))
-            except (json.JSONDecodeError, KeyError):
-                pass
+            except (json.JSONDecodeError, KeyError) as e:
+                from .utils import get_logger
+                logger = get_logger()
+                if logger:
+                    logger.parse_error("elasticsearch-info", str(e))
 
             # List indices
             command = [

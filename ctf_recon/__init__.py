@@ -9,7 +9,8 @@ __version__ = "1.0.0"
 __author__ = "CTF Automation"
 
 from .config import Config, RuntimeContext, WORDLISTS, WEB_PORTS, TIMEOUTS
-from .utils import Console, ReconSession, validate_target, validate_domain, safe_write_file, banner_grab, TIMEOUT_RC, run_modules_parallel
+from .utils import Console, ReconSession, validate_target, validate_domain, safe_write_file, banner_grab, TIMEOUT_RC, run_modules_parallel, set_logger, get_logger
+from .logger import ReconLogger
 from .base import ReconModule, discover_modules, get_module_class
 from .initial_recon import InitialRecon
 from .linux_recon import LinuxRecon
@@ -36,6 +37,9 @@ __all__ = [
     "banner_grab",
     "TIMEOUT_RC",
     "run_modules_parallel",
+    "set_logger",
+    "get_logger",
+    "ReconLogger",
     "ReconModule",
     "discover_modules",
     "get_module_class",

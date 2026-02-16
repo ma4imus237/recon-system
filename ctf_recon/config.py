@@ -145,6 +145,10 @@ class Config:
     # Scan settings
     scan_udp: bool = False
     aggressive: bool = False
+    full_scan: bool = False  # --full: aggressive all-inclusive scan mode
+
+    # Logging
+    log_level: str = "info"  # quiet, info, debug
 
     # Rate limiting
     nmap_rate: int = 5000  # --min-rate for nmap

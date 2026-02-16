@@ -18,7 +18,8 @@ import sys
 from pathlib import Path
 
 from ctf_recon.config import Config, RuntimeContext, WEB_PORTS, check_tools
-from ctf_recon.utils import Console, ReconSession, validate_target, run_modules_parallel
+from ctf_recon.utils import Console, ReconSession, validate_target, run_modules_parallel, set_logger
+from ctf_recon.logger import ReconLogger
 from ctf_recon.base import get_module_class
 from ctf_recon.initial_recon import InitialRecon
 from ctf_recon.linux_recon import LinuxRecon
@@ -142,6 +143,19 @@ Examples:
         help="Run enumeration modules in parallel (experimental)",
     )
 
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="Full scan mode: large wordlists, all optional scans, all web ports",
+    )
+
+    parser.add_argument(
+        "--log-level",
+        choices=["quiet", "info", "debug"],
+        default="info",
+        help="Log verbosity (default: info)",
+    )
+
     return parser.parse_args()
 
 
@@ -174,6 +188,8 @@ def load_or_create_session(args: argparse.Namespace) -> tuple[Config, ReconSessi
             interactive=not args.batch,
             scan_udp=args.udp,
             verbose=args.verbose,
+            full_scan=args.full,
+            log_level=args.log_level,
         )
 
         return config, session
@@ -203,6 +219,8 @@ def load_or_create_session(args: argparse.Namespace) -> tuple[Config, ReconSessi
         interactive=not args.batch,
         scan_udp=args.udp,
         verbose=args.verbose,
+        full_scan=args.full,
+        log_level=args.log_level,
     )
 
     target_dir = config.setup_target_directory()
@@ -274,9 +292,17 @@ def run_module(module: str, config: Config, session: ReconSession, args: argpars
 
         case "web":
             _ensure_ports(config, session)
-            port = _detect_web_port(session, args.port)
-            recon = WebRecon(config, session, port=port)
-            recon.run()
+            if config.full_scan:
+                web_ports = [p for p in session.get_open_ports() if p in WEB_PORTS]
+                if not web_ports:
+                    web_ports = [80]
+                for wp in web_ports:
+                    Console.info(f"Running Web recon on port {wp}...")
+                    WebRecon(config, session, port=wp).run()
+            else:
+                port = _detect_web_port(session, args.port)
+                recon = WebRecon(config, session, port=port)
+                recon.run()
 
         case "ad":
             _ensure_ports(config, session)
@@ -340,11 +366,21 @@ def run_full_recon(config: Config, session: ReconSession, args: argparse.Namespa
         cls = get_module_class(module)
         if cls is None:
             continue
+
+        # In full-scan mode, run web recon on every web port
+        if module == "web" and config.full_scan:
+            web_ports = [p for p in session.get_open_ports() if p in WEB_PORTS]
+            if not web_ports:
+                web_ports = [80]
+            for wp in web_ports:
+                modules_to_run.append((cls, {"port": wp}))
+            continue
+
         kwargs: dict = {}
         if module == "web":
             kwargs["port"] = _detect_web_port(session, args.port)
 
-        if config.interactive:
+        if config.interactive and not config.full_scan:
             label = cls.MODULE_NAME or module
             if not Console.confirm(f"Run {label}?"):
                 continue
@@ -381,12 +417,22 @@ def main():
         os.environ["HTTP_PROXY"] = args.proxy
         os.environ["HTTPS_PROXY"] = args.proxy
 
+    logger = None
     try:
         config, session = load_or_create_session(args)
 
+        # Initialize logger
+        log_file = session.output_dir / "recon.log"
+        logger = ReconLogger(log_file, level=config.log_level)
+        set_logger(logger)
+
         Console.info(f"Target: {config.target}")
         Console.info(f"Output: {session.output_dir}")
-        Console.info(f"Mode: {'Batch' if not config.interactive else 'Interactive'}")
+        mode_parts = ["Batch" if not config.interactive else "Interactive"]
+        if config.full_scan:
+            mode_parts.append("Full-Scan")
+        Console.info(f"Mode: {' + '.join(mode_parts)}")
+        Console.info(f"Log: {log_file} (level={config.log_level})")
         print()
 
         run_module(args.module, config, session, args)
@@ -404,6 +450,9 @@ def main():
             import traceback
             traceback.print_exc()
         sys.exit(1)
+    finally:
+        if logger:
+            logger.close()
 
 
 if __name__ == "__main__":
